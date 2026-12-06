@@ -300,6 +300,7 @@ async function mountOverlay({
   describedBy = null,
   anchorRect = null,
   inputPhase = 'plain',
+  touch = false,
 } = {}) {
   const source = readFileSync(clientPath, 'utf8')
   const head = createElement('head')
@@ -394,6 +395,7 @@ async function mountOverlay({
     },
     window: {
       innerHeight: 798,
+      matchMedia: (query) => ({ matches: touch === true && query === '(pointer: coarse)', media: query }),
       listeners: {},
       // Poll timers are recorded, never fired: one explicit poll per paint is
       // enough and a live interval would outlive the test.
@@ -500,10 +502,35 @@ async function mountOverlay({
     return event
   }
 
-  function pressKey(key) {
+  function pressSpace({ shift = false, meta = false, alt = false, ctrl = false, key = ' ', keyCode = 32, target = editor, defaultPrevented = false } = {}) {
     const event = {
       key,
-      keyCode: 0,
+      keyCode,
+      shiftKey: shift,
+      altKey: alt,
+      ctrlKey: ctrl,
+      metaKey: meta,
+      repeat: false,
+      isComposing: false,
+      defaultPrevented,
+      target,
+      prevented: false,
+      stopped: false,
+      preventDefault() {
+        event.prevented = true
+      },
+      stopImmediatePropagation() {
+        event.stopped = true
+      },
+    }
+    for (const handler of sandbox.window.listeners.keydown ?? []) handler(event)
+    return event
+  }
+
+  function pressKey(key, { keyCode = 0 } = {}) {
+    const event = {
+      key,
+      keyCode,
       shiftKey: false,
       altKey: false,
       ctrlKey: false,
@@ -528,6 +555,7 @@ async function mountOverlay({
     feedback,
     insertions,
     pressTab,
+    pressSpace,
     pressKey,
     editor,
     card,
@@ -710,6 +738,214 @@ test('modified Tab is never intercepted', async () => {
   const meta = harness.pressTab({ meta: true })
   assert.equal(harness.insertions.length, 0)
   assert.equal(meta.prevented, false)
+})
+
+test('Space fills the draft on a touch keyboard', async () => {
+  const harness = await mountOverlay({ touch: true })
+  const event = harness.pressSpace()
+
+  assert.equal(harness.insertions.length, 1, 'the composer is asked for exactly one insertion')
+  assert.equal(harness.insertions[0].text, '跑一下测试吧')
+  assert.equal(event.prevented, true, 'the space character itself is suppressed')
+  assert.equal(event.stopped, true)
+
+  const accepted = harness.feedback.find((item) => item.action === 'accepted')
+  assert.ok(accepted, 'acceptance is reported')
+  assert.equal(accepted.text, '跑一下测试吧')
+  assert.equal(accepted.turnSeq, 42)
+})
+
+test('a soft keyboard shift on Space does not block acceptance', async () => {
+  // Some soft keyboards report their own shift state on Space.
+  const harness = await mountOverlay({ touch: true })
+  const event = harness.pressSpace({ shift: true })
+
+  assert.equal(harness.insertions.length, 1, 'shift reported by the soft keyboard is not a chord')
+  assert.equal(event.prevented, true)
+})
+
+test('Shift+Space on a desktop keyboard still types a space', async () => {
+  const harness = await mountOverlay()
+  const event = harness.pressSpace({ shift: true })
+
+  assert.equal(harness.insertions.length, 0)
+  assert.equal(event.prevented, false)
+})
+
+test('Space on a desktop keyboard is left alone', async () => {
+  const harness = await mountOverlay()
+  const event = harness.pressSpace()
+
+  assert.equal(harness.insertions.length, 0, 'the desktop keeps Tab and ArrowRight as its accept keys')
+  assert.equal(event.prevented, false)
+  assert.equal(harness.feedback.some((item) => item.action === 'blocked'), false)
+})
+
+test('the legacy Spacebar key name fills on touch', async () => {
+  const harness = await mountOverlay({ touch: true })
+  const event = harness.pressSpace({ key: 'Spacebar' })
+
+  assert.equal(harness.insertions.length, 1)
+  assert.equal(event.prevented, true)
+})
+
+test('Space is left to the composer while a draft exists', async () => {
+  const harness = await mountOverlay({ draft: '我正在写', touch: true })
+  const before = harness.feedback.length
+  const event = harness.pressSpace()
+
+  assert.equal(harness.insertions.length, 0)
+  assert.equal(event.prevented, false)
+  assert.equal(harness.feedback.length, before, 'typing stays out of the overlay audit')
+})
+
+test('a refused accept is still reported for Tab', async () => {
+  const harness = await mountOverlay({ focusEditor: false })
+  const button = createElement('button')
+  harness.card.appendChild(button)
+  harness.sandbox.document.activeElement = button
+  harness.pressTab({ target: button })
+
+  const blocked = harness.feedback.find((item) => item.action === 'blocked')
+  assert.ok(blocked, 'Tab keeps its diagnostics')
+  assert.equal(blocked.reason, 'focus-elsewhere')
+})
+
+test('Alt, Ctrl and Meta keep Space for themselves', async () => {
+  for (const modifier of ['alt', 'ctrl', 'meta']) {
+    const harness = await mountOverlay({ touch: true })
+    const event = harness.pressSpace({ [modifier]: true })
+    assert.equal(harness.insertions.length, 0, modifier)
+    assert.equal(event.prevented, false, modifier)
+    assert.equal(harness.feedback.some((item) => item.action === 'blocked'), false, modifier)
+  }
+})
+
+test('Space outside the composer stays a normal keypress', async () => {
+  const harness = await mountOverlay({ focusEditor: false, touch: true })
+  const button = createElement('button')
+  harness.card.appendChild(button)
+  harness.sandbox.document.activeElement = button
+  const event = harness.pressSpace({ target: button })
+
+  assert.equal(harness.insertions.length, 0)
+  assert.equal(event.prevented, false, 'page scrolling and focus traversal keep working')
+  assert.equal(harness.feedback.some((item) => item.action === 'blocked'), false,
+    'an ordinary space is not audited as a blocked accept')
+})
+
+test('a Space flagged as IME-handled still fills on touch', async () => {
+  // iOS Chrome reports keyCode 229 for the first key after focus even with an
+  // empty draft; the key event is a placeholder, not a composition.
+  const harness = await mountOverlay({ touch: true })
+  const event = harness.pressSpace({ keyCode: 229 })
+
+  assert.equal(harness.insertions.length, 1)
+  assert.equal(event.prevented, true)
+  assert.equal(event.stopped, true)
+})
+
+test('the character of an IME-flagged Space is swallowed if it still arrives', async () => {
+  const harness = await mountOverlay({ touch: true })
+  harness.pressSpace({ keyCode: 229 })
+
+  const beforeInput = {
+    data: ' ',
+    inputType: 'insertText',
+    prevented: false,
+    preventDefault() {
+      beforeInput.prevented = true
+    },
+  }
+  for (const handler of harness.editor.listeners.beforeinput ?? []) handler(beforeInput)
+  assert.equal(beforeInput.prevented, true, 'the stray space must not land after the fill')
+})
+
+test('the IME guard swallows only one character', async () => {
+  const harness = await mountOverlay({ touch: true })
+  harness.pressSpace({ keyCode: 229 })
+
+  const dispatch = () => {
+    const event = {
+      data: ' ',
+      inputType: 'insertText',
+      prevented: false,
+      preventDefault() { event.prevented = true },
+    }
+    for (const handler of harness.editor.listeners.beforeinput ?? []) handler(event)
+    return event
+  }
+  assert.equal(dispatch().prevented, true, 'the stray character is swallowed once')
+  assert.equal(dispatch().prevented, false, 'the listener is gone after that one character')
+})
+
+test('the IME guard leaves other input alone', async () => {
+  const harness = await mountOverlay({ touch: true })
+  harness.pressSpace({ keyCode: 229 })
+
+  const event = {
+    data: 'a',
+    inputType: 'insertText',
+    prevented: false,
+    preventDefault() { event.prevented = true },
+  }
+  for (const handler of harness.editor.listeners.beforeinput ?? []) handler(event)
+  assert.equal(event.prevented, false, 'only the Space character is swallowed')
+})
+
+test('an IME-flagged Space on a desktop is ignored', async () => {
+  const harness = await mountOverlay()
+  const event = harness.pressSpace({ keyCode: 229 })
+
+  assert.equal(harness.insertions.length, 0)
+  assert.equal(event.prevented, false)
+})
+
+test('an IME-flagged Ctrl+Space is still a chord', async () => {
+  const harness = await mountOverlay({ touch: true })
+  const event = harness.pressSpace({ keyCode: 229, ctrl: true })
+
+  assert.equal(harness.insertions.length, 0)
+  assert.equal(event.prevented, false)
+})
+
+test('a composing Space is still left to the input method', async () => {
+  const harness = await mountOverlay({ touch: true })
+  const composing = {
+    key: ' ',
+    keyCode: 229,
+    shiftKey: false,
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    repeat: false,
+    isComposing: true,
+    target: harness.editor,
+    prevented: false,
+    stopped: false,
+    preventDefault() { composing.prevented = true },
+    stopImmediatePropagation() { composing.stopped = true },
+  }
+  for (const handler of harness.sandbox.window.listeners.keydown ?? []) handler(composing)
+
+  assert.equal(harness.insertions.length, 0)
+  assert.equal(composing.prevented, false)
+})
+
+test('an IME-flagged non-Space key is still ignored', async () => {
+  const harness = await mountOverlay({ touch: true })
+  const event = harness.pressKey('a', { keyCode: 229 })
+
+  assert.equal(harness.insertions.length, 0)
+  assert.equal(event.prevented, false)
+})
+
+test('the touch hint names Space instead of Tab', async () => {
+  const harness = await mountOverlay({ touch: true })
+  const [ghost, announcement] = harness.repaint().props.children
+  assert.equal(ghost.props.children[1].props.children, '空格填入')
+  assert.match(announcement.props.children, /按空格填入草稿/)
+  assert.doesNotMatch(announcement.props.children, /Esc/, 'a soft keyboard has no Escape key')
 })
 
 test('other keys reach the composer untouched', async () => {
