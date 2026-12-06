@@ -66,6 +66,7 @@ Removing the plugin does not itself delete existing audit logs. See [Model use a
 - A normally completed agent turn triggers one prediction. Failed, interrupted and aborted turns do not.
 - Suggestions appear only in a completely empty composer, without attachments, reference chips or queued messages.
 - **Tab / →** fills the focused composer as an undoable draft edit. Review or edit it before sending.
+- **Space** does the same on touch devices, where soft keyboards have no Tab key. A soft keyboard's own shift state on Space is ignored; desktop Shift+Space still types a space and Alt/Ctrl/Meta + Space is never accepted.
 - **Enter** remains owned by DSH's normal submission, queue and command handling. It does not accept a prediction.
 - A polite accessible status describes the suggestion and acceptance keys. **Escape** dismisses the current suggestion so **Tab** can navigate normally; polling does not revive the dismissed suggestion for the same turn and text.
 - State requests have a five-second deadline; failures clear stale suggestions and retry with bounded backoff.
